@@ -1,0 +1,244 @@
+#!/bin/bash
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+#  comp - Fast Video Compression Tool
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+set -euo pipefail
+
+show_help() {
+    cat << 'EOF'
+
+  ╔═══════════════════════════════════════════════════════╗
+  ║           comp — Fast Video Compression Tool          ║
+  ╚═══════════════════════════════════════════════════════╝
+
+  USAGE
+      comp [OPTIONS] <input_file>
+
+  DESCRIPTION
+      Compresses video files using ffmpeg with hardware-accelerated
+      or multi-threaded encoding. The output file keeps the same name
+      with an underscore appended before the extension.
+
+  EXAMPLES
+      comp video.mkv              →  video_.mkv   (30fps, original quality)
+      comp -r 24 video.mp4        →  video_.mp4   (24fps, original quality)
+      comp -q 28 video.mkv        →  video_.mkv   (30fps, CRF 28)
+      comp -r 60 -q 20 clip.mp4   →  clip_.mp4    (60fps, CRF 20)
+
+  OPTIONS
+      -r <fps>      Set output framerate (default: 30)
+      -q <crf>      Set quality via CRF value (0–51, lower = better quality)
+                    If not specified, quality is preserved (CRF 18)
+      --help, -h    Show this help message
+
+  QUALITY GUIDE (CRF values)
+      0  .......... Lossless (huge file)
+      15–18 ....... Visually lossless (default)
+      19–23 ....... Great quality, smaller file
+      24–28 ....... Good quality, much smaller
+      29–51 ....... Low quality, smallest file
+
+  SPEED
+      The tool automatically picks the fastest encoder available:
+        • NVIDIA GPU  (h264_nvenc)  — if detected
+        • AMD GPU     (h264_vaapi)  — if detected (integrated/discrete)
+        • AMD AMF     (h264_amf)    — alternative AMD path
+        • CPU multi-threaded (libx264, all cores)  — fallback
+
+  NOTES
+      • Audio is copied without re-encoding (no quality loss)
+      • Container format is kept the same as the input
+
+EOF
+}
+
+# ── Defaults ──────────────────────────────────────
+FPS=30
+CRF=""
+CRF_SET=false
+INPUT=""
+
+# ── Parse arguments ───────────────────────────────
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --help|-h)
+            show_help
+            exit 0
+            ;;
+        -r)
+            if [[ -z "${2:-}" ]]; then
+                echo "Error: -r requires a framerate value."
+                exit 1
+            fi
+            FPS="$2"
+            shift 2
+            ;;
+        -q)
+            if [[ -z "${2:-}" ]]; then
+                echo "Error: -q requires a CRF value (0–51)."
+                exit 1
+            fi
+            CRF="$2"
+            CRF_SET=true
+            shift 2
+            ;;
+        -*)
+            echo "Error: Unknown option '$1'"
+            echo "Run 'comp --help' for usage info."
+            exit 1
+            ;;
+        *)
+            INPUT="$1"
+            shift
+            ;;
+    esac
+done
+
+# ── Validate input ────────────────────────────────
+if [[ -z "$INPUT" ]]; then
+    echo "Error: No input file specified."
+    echo "Run 'comp --help' for usage info."
+    exit 1
+fi
+
+if [[ ! -f "$INPUT" ]]; then
+    echo "Error: File '$INPUT' not found."
+    exit 1
+fi
+
+# Default CRF: 18 preserves quality closely
+if [[ "$CRF_SET" == false ]]; then
+    CRF=18
+fi
+
+# ── Build output filename: name_.ext ──────────────
+EXT="${INPUT##*.}"
+BASE="${INPUT%.*}"
+OUTPUT="${BASE}_.${EXT}"
+
+echo ""
+echo "  ┌─────────────────────────────────────────┐"
+echo "  │  comp — compressing video…               │"
+echo "  └─────────────────────────────────────────┘"
+echo ""
+echo "  Input:     $INPUT"
+echo "  Output:    $OUTPUT"
+echo "  FPS:       $FPS"
+if [[ "$CRF_SET" == true ]]; then
+    echo "  Quality:   CRF $CRF (user-specified)"
+else
+    echo "  Quality:   CRF $CRF (preserving original)"
+fi
+echo ""
+
+# ── Detect encoder & encode ───────────────────────
+FFMPEG_EXIT=0
+ENCODERS=$(ffmpeg -hide_banner -encoders 2>/dev/null)
+THREADS=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+
+# Check for actual NVIDIA hardware (not just ffmpeg compile flag)
+has_nvidia_gpu() {
+    command -v nvidia-smi &>/dev/null && nvidia-smi &>/dev/null && return 0
+    [[ -e /dev/nvidia0 ]] && return 0
+    return 1
+}
+
+# Find the best available VAAPI render device
+find_vaapi_device() {
+    for dev in /dev/dri/renderD128 /dev/dri/renderD129; do
+        [[ -e "$dev" ]] && echo "$dev" && return 0
+    done
+    return 1
+}
+
+# Quick probe: test if a GPU encoder actually works (encode 1 frame)
+test_vaapi_encoder() {
+    local dev="$1"
+    ffmpeg -y -hwaccel vaapi -hwaccel_output_format vaapi \
+        -vaapi_device "$dev" \
+        -f lavfi -i "color=black:s=64x64:d=0.04" \
+        -vf "format=nv12|vaapi,hwupload" \
+        -c:v h264_vaapi -frames:v 1 \
+        -f null - &>/dev/null 2>&1
+}
+
+ENCODED=false
+
+# ── Try 1: NVIDIA GPU ────────────────────────────
+if ! $ENCODED && has_nvidia_gpu && echo "$ENCODERS" | grep -q h264_nvenc; then
+    echo "  🚀 Using NVIDIA GPU acceleration (h264_nvenc)"
+    echo ""
+    ffmpeg -y -hwaccel cuda -i "$INPUT" \
+        -c:v h264_nvenc -preset p4 -tune hq \
+        -rc vbr -cq "$CRF" \
+        -r "$FPS" \
+        -c:a copy \
+        -movflags +faststart \
+        "$OUTPUT" && ENCODED=true || rm -f "$OUTPUT"
+fi
+
+# ── Try 2: AMD / Intel VAAPI ─────────────────────
+if ! $ENCODED && echo "$ENCODERS" | grep -q h264_vaapi; then
+    if VAAPI_DEV=$(find_vaapi_device) && test_vaapi_encoder "$VAAPI_DEV"; then
+        echo "  🚀 Using AMD GPU acceleration (h264_vaapi via $VAAPI_DEV)"
+        echo ""
+        ffmpeg -y -hwaccel vaapi -hwaccel_output_format vaapi \
+            -vaapi_device "$VAAPI_DEV" \
+            -i "$INPUT" \
+            -vf "format=nv12|vaapi,hwupload" \
+            -c:v h264_vaapi -qp "$CRF" \
+            -r "$FPS" \
+            -c:a copy \
+            -movflags +faststart \
+            "$OUTPUT" && ENCODED=true || rm -f "$OUTPUT"
+    fi
+fi
+
+# ── Try 3: AMD AMF ───────────────────────────────
+if ! $ENCODED && echo "$ENCODERS" | grep -q h264_amf; then
+    echo "  🚀 Trying AMD AMF acceleration (h264_amf)..."
+    echo ""
+    ffmpeg -y -i "$INPUT" \
+        -c:v h264_amf -quality balanced \
+        -rc cqp -qp_i "$CRF" -qp_p "$CRF" -qp_b "$CRF" \
+        -r "$FPS" \
+        -c:a copy \
+        -movflags +faststart \
+        "$OUTPUT" && ENCODED=true || rm -f "$OUTPUT"
+fi
+
+# ── Fallback: CPU multi-threaded ─────────────────
+if ! $ENCODED; then
+    echo "  ⚡ Using CPU multi-threaded encoding (libx264, $THREADS threads)"
+    echo ""
+    ffmpeg -y -i "$INPUT" \
+        -c:v libx264 -preset veryfast -crf "$CRF" \
+        -r "$FPS" \
+        -threads "$THREADS" \
+        -c:a copy \
+        -movflags +faststart \
+        "$OUTPUT" || FFMPEG_EXIT=$?
+fi
+
+# ── Results ───────────────────────────────────────
+echo ""
+if [[ $FFMPEG_EXIT -eq 0 ]]; then
+    IN_SIZE=$(stat --format="%s" "$INPUT" 2>/dev/null || stat -f "%z" "$INPUT" 2>/dev/null || echo 0)
+    OUT_SIZE=$(stat --format="%s" "$OUTPUT" 2>/dev/null || stat -f "%z" "$OUTPUT" 2>/dev/null || echo 0)
+
+    if [[ "$IN_SIZE" -gt 0 && "$OUT_SIZE" -gt 0 ]]; then
+        RATIO=$(awk "BEGIN {printf \"%.1f\", ($OUT_SIZE/$IN_SIZE)*100}")
+        IN_MB=$(awk "BEGIN {printf \"%.2f\", $IN_SIZE/1048576}")
+        OUT_MB=$(awk "BEGIN {printf \"%.2f\", $OUT_SIZE/1048576}")
+        echo "  ✅ Done!  ${IN_MB} MB → ${OUT_MB} MB  (${RATIO}% of original)"
+    else
+        echo "  ✅ Done!"
+    fi
+    echo "  📁 Output: $OUTPUT"
+    echo ""
+else
+    echo "  ❌ Encoding failed! (ffmpeg exit code: $FFMPEG_EXIT)"
+    echo ""
+    exit 1
+fi
